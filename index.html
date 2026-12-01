@@ -2026,14 +2026,14 @@
   <!-- Modal 5: Partial / Early Submit Confirmation Dialog -->
   <dialog id="submit-dialog" class="modal-dialog modal-sm" aria-labelledby="submit-dialog-title">
     <div class="modal-header">
-      <h2 id="submit-dialog-title" class="modal-title">Submit Paper for Grading?</h2>
+      <h2 id="submit-dialog-title" class="modal-title">Submit Selected Answers?</h2>
     </div>
     <div class="modal-body">
-      <p id="submit-dialog-message">You haven't answered all 70 questions yet. Submitting now will reveal your score plus the correct answers and rationales for all questions.</p>
+      <p id="submit-dialog-message">Your selected answers will be graded. Any unanswered questions will stay unrevealed so you can continue anytime.</p>
     </div>
     <form method="dialog" class="modal-footer">
       <button value="cancel" class="btn btn-secondary" autofocus>Keep Working</button>
-      <button value="confirm" class="btn btn-primary">Submit &amp; Check Answers</button>
+      <button id="submit-dialog-confirm-btn" value="confirm" class="btn btn-primary">Grade Selected Answers</button>
     </form>
   </dialog>
   <script>
@@ -19856,7 +19856,8 @@ window.PRINCE2_PAPERS.push({
     resetDialogMessage: document.getElementById("reset-dialog-message"),
 
     submitDialog: document.getElementById("submit-dialog"),
-    submitDialogMessage: document.getElementById("submit-dialog-message")
+    submitDialogMessage: document.getElementById("submit-dialog-message"),
+    submitDialogConfirmBtn: document.getElementById("submit-dialog-confirm-btn")
   };
 
   function loadState() {
@@ -19865,22 +19866,37 @@ window.PRINCE2_PAPERS.push({
       viewMode: "all", // "all" | "single"
       answers: {},
       flags: {},
-      submittedPapers: {},
+      gradedQuestions: {},
       celebratedPapers: {}
     };
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return fallback;
       const parsed = JSON.parse(raw);
+      const answers = parsed.answers && typeof parsed.answers === "object" ? parsed.answers : {};
+      const gradedQuestions =
+        parsed.gradedQuestions && typeof parsed.gradedQuestions === "object"
+          ? parsed.gradedQuestions
+          : {};
+
+      // Migrate legacy submittedPapers boolean map cleanly (only answered items are graded)
+      if (parsed.submittedPapers && typeof parsed.submittedPapers === "object") {
+        for (const [pid, wasSub] of Object.entries(parsed.submittedPapers)) {
+          if (wasSub && !gradedQuestions[pid] && answers[pid]) {
+            gradedQuestions[pid] = {};
+            for (const qNum of Object.keys(answers[pid])) {
+              gradedQuestions[pid][qNum] = true;
+            }
+          }
+        }
+      }
+
       return {
         activePaperId: papersById[parsed.activePaperId] ? parsed.activePaperId : fallback.activePaperId,
         viewMode: parsed.viewMode === "single" ? "single" : "all",
-        answers: parsed.answers && typeof parsed.answers === "object" ? parsed.answers : {},
+        answers,
         flags: parsed.flags && typeof parsed.flags === "object" ? parsed.flags : {},
-        submittedPapers:
-          parsed.submittedPapers && typeof parsed.submittedPapers === "object"
-            ? parsed.submittedPapers
-            : {},
+        gradedQuestions,
         celebratedPapers:
           parsed.celebratedPapers && typeof parsed.celebratedPapers === "object"
             ? parsed.celebratedPapers
@@ -19891,8 +19907,18 @@ window.PRINCE2_PAPERS.push({
     }
   }
 
-  function isPaperSubmitted(paperId) {
-    return Boolean(state.submittedPapers && state.submittedPapers[paperId]);
+  function getGradedMap(paperId) {
+    if (!state.gradedQuestions) state.gradedQuestions = {};
+    if (!state.gradedQuestions[paperId]) state.gradedQuestions[paperId] = {};
+    return state.gradedQuestions[paperId];
+  }
+
+  function isQuestionGraded(paperId, qNumber) {
+    return Boolean(state.gradedQuestions?.[paperId]?.[qNumber]);
+  }
+
+  function hasAnyGraded(paperId) {
+    return Object.keys(state.gradedQuestions?.[paperId] || {}).length > 0;
   }
 
   function saveState() {
@@ -19918,32 +19944,42 @@ window.PRINCE2_PAPERS.push({
   function computePaperStats(paper) {
     const ansMap = getPaperAnswers(paper.id);
     const flagMap = getPaperFlags(paper.id);
+    const gradedMap = getGradedMap(paper.id);
     let answered = 0;
+    let graded = 0;
+    let ungraded = 0;
     let correct = 0;
     let flagged = 0;
     for (const q of paper.questions) {
       const pick = ansMap[q.number];
       if (pick) {
         answered += 1;
-        if (pick === q.answer) correct += 1;
+        if (gradedMap[q.number]) {
+          graded += 1;
+          if (pick === q.answer) correct += 1;
+        } else {
+          ungraded += 1;
+        }
       }
       if (flagMap[q.number]) {
         flagged += 1;
       }
     }
     const pct = paper.totalMarks > 0 ? Math.round((correct / paper.totalMarks) * 100) : 0;
-    const isSubmitted = isPaperSubmitted(paper.id);
     return {
       answered,
+      graded,
+      ungraded,
       unanswered: paper.totalMarks - answered,
       flagged,
       correct,
       total: paper.totalMarks,
       passMarks: paper.passMarks,
       pct,
-      isSubmitted,
+      isSubmitted: graded > 0,
+      isFullyGraded: graded === paper.totalMarks,
       isComplete: answered === paper.totalMarks,
-      isPassing: isSubmitted && correct >= paper.passMarks
+      isPassing: graded > 0 && correct >= paper.passMarks
     };
   }
 
@@ -19958,7 +19994,7 @@ window.PRINCE2_PAPERS.push({
       answered += s.answered;
       total += s.total;
       correct += s.correct;
-      if (!s.isSubmitted) allSubmitted = false;
+      if (!s.isFullyGraded) allSubmitted = false;
     }
     return {
       answered,
@@ -20014,9 +20050,11 @@ window.PRINCE2_PAPERS.push({
 
       const countSpan = document.createElement("span");
       countSpan.className = "tab-count-pill";
-      countSpan.textContent = stats.isSubmitted
+      countSpan.textContent = stats.isFullyGraded
         ? `✓ ${stats.correct}/${stats.total}`
-        : `${stats.answered}/${stats.total}`;
+        : stats.graded > 0
+          ? `${stats.correct}/${stats.graded} · ${stats.answered}/${stats.total}`
+          : `${stats.answered}/${stats.total}`;
 
       btn.append(titleSpan, countSpan);
       btn.addEventListener("click", () => switchPaper(paper.id));
@@ -20070,14 +20108,20 @@ window.PRINCE2_PAPERS.push({
     const officialBank = computeOfficialBankProgress();
 
     els.kpiAnswered.textContent = `${stats.answered} / ${stats.total}`;
-    els.kpiScore.textContent = stats.isSubmitted ? `${stats.correct} (${stats.pct}%)` : "After submit";
+    if (stats.graded === 0) {
+      els.kpiScore.textContent = "After submit";
+    } else if (stats.graded < stats.total) {
+      els.kpiScore.textContent = `${stats.correct}/${stats.graded} (${stats.pct}%)`;
+    } else {
+      els.kpiScore.textContent = `${stats.correct} (${stats.pct}%)`;
+    }
     els.kpiTarget.textContent = `${stats.passMarks} / ${stats.total}`;
 
     els.progressBar.max = stats.total;
     els.progressBar.value = stats.answered;
     els.officialMasteryCaption.textContent = `Official Bank: ${officialBank.answered} / ${officialBank.total}`;
 
-    if (!stats.isSubmitted) {
+    if (stats.graded === 0) {
       els.passStatusBadge.className = "status-pill status-neutral";
       els.passStatusBadge.textContent =
         stats.answered === 0
@@ -20085,32 +20129,55 @@ window.PRINCE2_PAPERS.push({
           : `In progress (${stats.flagged} flagged)`;
     } else if (stats.isPassing) {
       els.passStatusBadge.className = "status-pill status-pass";
-      els.passStatusBadge.textContent = `✓ Passed (${stats.pct}%)`;
+      els.passStatusBadge.textContent = `✓ Passed (${stats.correct}/${stats.total})`;
+    } else if (stats.graded < stats.total) {
+      const acc = Math.round((stats.correct / stats.graded) * 100);
+      els.passStatusBadge.className = acc >= paper.passPercentage ? "status-pill status-pass" : "status-pill status-below";
+      els.passStatusBadge.textContent = `${stats.correct}/${stats.graded} graded (${acc}%)`;
     } else {
       els.passStatusBadge.className = "status-pill status-below";
       els.passStatusBadge.textContent = `Below pass (${stats.pct}%)`;
     }
 
-    // Toggle Submit vs Resume Editing buttons
-    if (els.submitPaperBtn) els.submitPaperBtn.hidden = stats.isSubmitted;
-    if (els.unlockPaperBtn) els.unlockPaperBtn.hidden = !stats.isSubmitted;
-    if (els.submitPaperBottomBtn) els.submitPaperBottomBtn.hidden = stats.isSubmitted;
-    if (els.unlockPaperBottomBtn) els.unlockPaperBottomBtn.hidden = !stats.isSubmitted;
+    // Submit remains usable whenever ungraded answers exist (or before any submission); Hide/Resume appears once any question is graded
+    const canSubmitNew = stats.ungraded > 0 || stats.graded === 0;
+    const submitLabel =
+      stats.graded > 0 && stats.ungraded > 0
+        ? `Grade ${stats.ungraded} New Answer${stats.ungraded === 1 ? "" : "s"}`
+        : "Submit Paper & Grade";
+    if (els.submitPaperBtn) {
+      els.submitPaperBtn.hidden = !canSubmitNew;
+      els.submitPaperBtn.textContent = submitLabel;
+    }
+    if (els.submitPaperBottomBtn) {
+      els.submitPaperBottomBtn.hidden = !canSubmitNew;
+      els.submitPaperBottomBtn.textContent = submitLabel;
+    }
+    if (els.unlockPaperBtn) els.unlockPaperBtn.hidden = stats.graded === 0;
+    if (els.unlockPaperBottomBtn) els.unlockPaperBottomBtn.hidden = stats.graded === 0;
 
-    if (els.legendAnswered) els.legendAnswered.hidden = stats.isSubmitted;
-    if (els.legendCorrect) els.legendCorrect.hidden = !stats.isSubmitted;
-    if (els.legendIncorrect) els.legendIncorrect.hidden = !stats.isSubmitted;
+    if (els.legendAnswered) els.legendAnswered.hidden = stats.isFullyGraded;
+    if (els.legendCorrect) els.legendCorrect.hidden = stats.graded === 0;
+    if (els.legendIncorrect) els.legendIncorrect.hidden = stats.graded === 0;
 
     if (els.submitFooterTitle && els.submitFooterStatus) {
-      if (stats.isSubmitted) {
-        els.submitFooterTitle.textContent = `Paper Graded: ${stats.correct} / ${stats.total} (${stats.pct}%)`;
-        els.submitFooterStatus.textContent = stats.isPassing
-          ? `Pass achieved (target ${stats.passMarks}/${stats.total}). Review any rationales above or resume editing.`
-          : `Pass target is ${stats.passMarks}/${stats.total} (${paper.passPercentage}%). Review rationales or reset to retake.`;
-      } else {
+      if (stats.graded === 0) {
         els.submitFooterTitle.textContent = `Ready to check your answers? (${stats.answered} of ${stats.total} selected)`;
         els.submitFooterStatus.textContent =
-          "Answers and rationales stay hidden while you work and flag questions. Click Submit anytime—even before finishing all 70.";
+          "Answers stay hidden while you work and flag questions. Unanswered questions stay unrevealed after submit so you can continue anytime.";
+      } else if (stats.ungraded > 0) {
+        els.submitFooterTitle.textContent = `Graded: ${stats.correct} / ${stats.graded} · ${stats.ungraded} new answer(s) ready`;
+        els.submitFooterStatus.textContent =
+          `Click '${submitLabel}' to grade your newly selected answers. Still-unanswered questions stay unhighlighted so you can continue later.`;
+      } else if (stats.graded < stats.total) {
+        els.submitFooterTitle.textContent = `Graded So Far: ${stats.correct} / ${stats.graded} (${stats.total - stats.graded} unanswered)`;
+        els.submitFooterStatus.textContent =
+          "Unanswered questions remain clean and editable with no answer highlights—select answers on remaining questions whenever you're ready and submit again.";
+      } else {
+        els.submitFooterTitle.textContent = `Paper Graded: ${stats.correct} / ${stats.total} (${stats.pct}%)`;
+        els.submitFooterStatus.textContent = stats.isPassing
+          ? `Pass achieved (target ${stats.passMarks}/${stats.total}). Review rationales above or click Reset to retake.`
+          : `Pass target is ${stats.passMarks}/${stats.total} (${paper.passPercentage}%). Review rationales or reset to retake.`;
       }
     }
 
@@ -20132,7 +20199,6 @@ window.PRINCE2_PAPERS.push({
     const paper = getActivePaper();
     const ansMap = getPaperAnswers(paper.id);
     const flagMap = getPaperFlags(paper.id);
-    const isSubmitted = isPaperSubmitted(paper.id);
 
     els.questionNavGrid.replaceChildren();
     const frag = document.createDocumentFragment();
@@ -20144,9 +20210,10 @@ window.PRINCE2_PAPERS.push({
       btn.dataset.qnum = String(q.number);
 
       const pick = ansMap[q.number];
+      const isGraded = Boolean(pick) && isQuestionGraded(paper.id, q.number);
       let stateDesc = "unanswered";
       if (pick) {
-        if (!isSubmitted) {
+        if (!isGraded) {
           btn.classList.add("is-answered");
           stateDesc = "answered";
         } else if (pick === q.answer) {
@@ -20186,12 +20253,12 @@ window.PRINCE2_PAPERS.push({
     const ansMap = getPaperAnswers(paperId);
     const flagMap = getPaperFlags(paperId);
     const pick = ansMap[q.number];
-    const isSubmitted = isPaperSubmitted(paperId);
+    const isGraded = Boolean(pick) && isQuestionGraded(paperId, q.number);
 
     if (statusFilter === "UNANSWERED" && pick) return false;
     if (statusFilter === "ANSWERED" && !pick) return false;
-    if (statusFilter === "CORRECT" && (!isSubmitted || pick !== q.answer)) return false;
-    if (statusFilter === "INCORRECT" && (!isSubmitted || !pick || pick === q.answer)) return false;
+    if (statusFilter === "CORRECT" && (!isGraded || pick !== q.answer)) return false;
+    if (statusFilter === "INCORRECT" && (!isGraded || pick === q.answer)) return false;
     if (statusFilter === "FLAGGED" && !flagMap[q.number]) return false;
 
     if (searchQuery) {
@@ -20283,7 +20350,7 @@ window.PRINCE2_PAPERS.push({
       empty.className = "empty-state";
       const p = document.createElement("p");
       const hiddenBecauseUnsubmitted =
-        !isPaperSubmitted(paper.id) &&
+        !hasAnyGraded(paper.id) &&
         (statusFilter === "CORRECT" || statusFilter === "INCORRECT");
       p.textContent = hiddenBecauseUnsubmitted
         ? "Correct / Incorrect review filters become active after you click ‘Submit Paper & Grade’."
@@ -20381,15 +20448,15 @@ window.PRINCE2_PAPERS.push({
   function populateQuestionCardContent(article, paper, q) {
     const ansMap = getPaperAnswers(paper.id);
     const flagMap = getPaperFlags(paper.id);
-    const isSubmitted = isPaperSubmitted(paper.id);
     const pickedKey = ansMap[q.number] || null;
     const isAnswered = Boolean(pickedKey);
-    const isCorrect = isSubmitted && isAnswered && pickedKey === q.answer;
+    const isGraded = isAnswered && isQuestionGraded(paper.id, q.number);
+    const isCorrect = isGraded && pickedKey === q.answer;
     const isFlagged = Boolean(flagMap[q.number]);
 
-    article.classList.toggle("card-correct", isSubmitted && isAnswered && isCorrect);
-    article.classList.toggle("card-incorrect", isSubmitted && isAnswered && !isCorrect);
-    article.classList.toggle("card-unanswered", isSubmitted && !isAnswered);
+    article.classList.toggle("card-correct", isGraded && isCorrect);
+    article.classList.toggle("card-incorrect", isGraded && !isCorrect);
+    article.classList.remove("card-unanswered");
     article.replaceChildren();
 
     // Header
@@ -20409,17 +20476,12 @@ window.PRINCE2_PAPERS.push({
 
     metaLeft.append(numBadge, secTag);
 
-    if (isSubmitted) {
+    if (isGraded) {
       const verdict = document.createElement("span");
-      if (!isAnswered) {
-        verdict.className = "q-verdict-badge verdict-unanswered";
-        verdict.textContent = `○ Unanswered · Correct is ${q.answer}`;
-      } else {
-        verdict.className = `q-verdict-badge ${isCorrect ? "verdict-correct" : "verdict-incorrect"}`;
-        verdict.textContent = isCorrect
-          ? "✓ Correct (1 / 1 mark)"
-          : `✕ Incorrect · Correct is ${q.answer}`;
-      }
+      verdict.className = `q-verdict-badge ${isCorrect ? "verdict-correct" : "verdict-incorrect"}`;
+      verdict.textContent = isCorrect
+        ? "✓ Correct (1 / 1 mark)"
+        : `✕ Incorrect · Correct is ${q.answer}`;
       metaLeft.appendChild(verdict);
     } else if (isAnswered) {
       const verdict = document.createElement("span");
@@ -20431,7 +20493,7 @@ window.PRINCE2_PAPERS.push({
     const actionsRight = document.createElement("div");
     actionsRight.className = "q-actions-right";
 
-    if (isAnswered && !isSubmitted) {
+    if (isAnswered && !isGraded) {
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "btn btn-ghost btn-sm";
@@ -20487,7 +20549,7 @@ window.PRINCE2_PAPERS.push({
       const isThisPicked = pickedKey === opt.key;
       const isThisAnswer = q.answer === opt.key;
 
-      if (isSubmitted) {
+      if (isGraded) {
         if (isThisAnswer) {
           label.classList.add("option-is-correct");
         } else if (isThisPicked && !isCorrect) {
@@ -20501,7 +20563,7 @@ window.PRINCE2_PAPERS.push({
       input.name = radioGroupName;
       input.value = opt.key;
       input.checked = isThisPicked;
-      input.disabled = isSubmitted;
+      input.disabled = isGraded;
 
       input.addEventListener("change", () => {
         handleSelectOption(paper, q, opt.key, article, inputId);
@@ -20523,7 +20585,7 @@ window.PRINCE2_PAPERS.push({
       mainLine.append(keyPrefix, optText);
       body.appendChild(mainLine);
 
-      if (isSubmitted) {
+      if (isGraded) {
         if (isThisPicked && isCorrect) {
           const tag = document.createElement("span");
           tag.className = "option-state-tag option-state-correct";
@@ -20549,8 +20611,8 @@ window.PRINCE2_PAPERS.push({
     fieldset.appendChild(optionsStack);
     article.appendChild(fieldset);
 
-    // Rationale Panel appears ONLY after the user clicks Submit Paper
-    if (isSubmitted) {
+    // Rationale Panel appears ONLY for questions that have been answered AND submitted
+    if (isGraded) {
       article.appendChild(buildRationalePanel(q, pickedKey, isCorrect));
     }
   }
@@ -20632,7 +20694,7 @@ window.PRINCE2_PAPERS.push({
   }
 
   function handleSelectOption(paper, q, selectedKey, articleEl, inputIdToRestoreFocus) {
-    if (isPaperSubmitted(paper.id)) return;
+    if (isQuestionGraded(paper.id, q.number)) return;
     const ansMap = getPaperAnswers(paper.id);
     ansMap[q.number] = selectedKey;
     saveState();
@@ -20652,7 +20714,7 @@ window.PRINCE2_PAPERS.push({
   }
 
   function handleClearAnswer(paper, q, articleEl) {
-    if (isPaperSubmitted(paper.id)) return;
+    if (isQuestionGraded(paper.id, q.number)) return;
     const ansMap = getPaperAnswers(paper.id);
     delete ansMap[q.number];
     saveState();
@@ -20667,12 +20729,23 @@ window.PRINCE2_PAPERS.push({
 
   function requestSubmitPaper() {
     const paper = getActivePaper();
-    if (isPaperSubmitted(paper.id)) return;
     const stats = computePaperStats(paper);
+    if (els.submitDialogConfirmBtn) {
+      els.submitDialogConfirmBtn.hidden = stats.ungraded === 0;
+    }
+    if (stats.ungraded === 0) {
+      announce("Select at least one new answer before submitting for grading.");
+      els.submitDialogMessage.textContent =
+        stats.answered === 0
+          ? "You haven't selected any answers yet. Select one or more answers first, then click Submit to grade them."
+          : "All of your selected answers are already graded. Answer any remaining question(s) to submit a new batch.";
+      els.submitDialog.showModal();
+      return;
+    }
     if (stats.answered < stats.total) {
       const flagNote = stats.flagged > 0 ? `, ${stats.flagged} flagged` : "";
       els.submitDialogMessage.textContent =
-        `You have answered ${stats.answered} of ${stats.total} questions (${stats.unanswered} unanswered${flagNote}). Submitting now will grade your current answers and reveal all answers and rationales.`;
+        `Grade your ${stats.ungraded} newly selected answer(s)? (${stats.unanswered} unanswered${flagNote}). Unanswered questions will remain unrevealed with no answer highlights so you can continue anytime.`;
       els.submitDialog.showModal();
     } else {
       performPaperSubmission();
@@ -20681,22 +20754,34 @@ window.PRINCE2_PAPERS.push({
 
   function performPaperSubmission() {
     const paper = getActivePaper();
+    const ansMap = getPaperAnswers(paper.id);
+    const gradedMap = getGradedMap(paper.id);
+    let newlyGraded = 0;
+    for (const q of paper.questions) {
+      if (ansMap[q.number] && !gradedMap[q.number]) {
+        gradedMap[q.number] = true;
+        newlyGraded += 1;
+      }
+    }
+    if (newlyGraded === 0) return;
+
     stopTimer();
-    state.submittedPapers[paper.id] = true;
-    state.celebratedPapers[paper.id] = true;
+    if (Object.keys(gradedMap).length === paper.totalMarks) {
+      state.celebratedPapers[paper.id] = true;
+    }
     saveState();
 
     const nowStats = computePaperStats(paper);
     renderAll();
     announce(
-      `Submitted ${paper.shortTitle}: You scored ${nowStats.correct} out of ${nowStats.total} (${nowStats.pct}%).`
+      `Graded ${nowStats.graded} question(s) in ${paper.shortTitle}: ${nowStats.correct} correct.`
     );
     openCompletionMilestoneDialog(paper, nowStats);
   }
 
   function unlockPaperForEditing() {
     const paper = getActivePaper();
-    delete state.submittedPapers[paper.id];
+    delete state.gradedQuestions[paper.id];
     delete state.celebratedPapers[paper.id];
     if (statusFilter === "CORRECT" || statusFilter === "INCORRECT") {
       statusFilter = "ALL";
@@ -20704,7 +20789,7 @@ window.PRINCE2_PAPERS.push({
     }
     saveState();
     renderAll();
-    announce(`Resumed editing ${paper.shortTitle}. Your answers are saved and results are hidden until you submit.`);
+    announce(`Hid graded results for ${paper.shortTitle}. All answers stay saved and editable until you submit again.`);
   }
 
   function openCompletionMilestoneDialog(completedPaper, stats) {
@@ -20723,19 +20808,26 @@ window.PRINCE2_PAPERS.push({
     if (completedPaper.isOfficial && officialBank.exhausted) {
       els.milestoneKicker.textContent = "All 140 Attached Questions Completed!";
       els.milestoneTitle.textContent = "Official NowByou Exam Bank Exhausted!";
+    } else if (!stats.isFullyGraded) {
+      els.milestoneKicker.textContent = "Partial Submission Graded";
+      els.milestoneTitle.textContent = `Graded ${stats.graded} of ${stats.total}: ${completedPaper.shortTitle}`;
     } else {
       els.milestoneKicker.textContent = stats.isPassing ? "Practitioner Pass Achieved!" : "Paper Complete";
       els.milestoneTitle.textContent = `Completed: ${completedPaper.shortTitle}`;
     }
 
     const scoreSummary = document.createElement("p");
-    scoreSummary.textContent = `You answered ${stats.answered} of ${stats.total} questions and scored ${stats.correct} out of ${stats.total} (${stats.pct}%). The PRINCE2® v7 Practitioner pass mark is ${stats.passMarks}/${stats.total} (${completedPaper.passPercentage}%).`;
+    scoreSummary.textContent = stats.isFullyGraded
+      ? `You answered ${stats.answered} of ${stats.total} questions and scored ${stats.correct} out of ${stats.total} (${stats.pct}%). The PRINCE2® v7 Practitioner pass mark is ${stats.passMarks}/${stats.total} (${completedPaper.passPercentage}%).`
+      : `You scored ${stats.correct} out of ${stats.graded} graded questions (${Math.round((stats.correct / stats.graded) * 100)}% accuracy; ${stats.correct}/${stats.total} total marks).`;
 
     const statusCallout = document.createElement("p");
     statusCallout.style.setProperty("font-weight", "650");
-    statusCallout.textContent = stats.isPassing
-      ? "✓ Congratulations — your score exceeds the 60% Practitioner pass threshold! Full rationales are now unlocked below every question."
-      : "Full rationales are now unlocked below every question. Use the ‘Incorrect Only (After Submit)’ filter to review missed questions, or click ‘Resume Editing’ to keep practicing.";
+    statusCallout.textContent = !stats.isFullyGraded
+      ? `Rationales are unlocked for the ${stats.graded} answered question(s). The ${stats.total - stats.graded} unanswered question(s) remain clean and unhighlighted—continue answering them at any point and submit again.`
+      : stats.isPassing
+        ? "✓ Congratulations — your score exceeds the 60% Practitioner pass threshold! Full rationales are now unlocked below every question."
+        : "Full rationales are now unlocked below every question. Use the ‘Incorrect Only (After Submit)’ filter to review missed questions, or reset to retake.";
 
     els.milestoneBody.append(scoreSummary, statusCallout);
 
@@ -20860,10 +20952,10 @@ window.PRINCE2_PAPERS.push({
   function renderSettingsAnalytics() {
     const paper = getActivePaper();
     const ansMap = getPaperAnswers(paper.id);
-    const isSubmitted = isPaperSubmitted(paper.id);
+    const hasGraded = hasAnyGraded(paper.id);
     els.syllabusBreakdownList.replaceChildren();
 
-    if (!isSubmitted) {
+    if (!hasGraded) {
       const note = document.createElement("p");
       note.className = "settings-hint";
       note.textContent = "Accuracy by PRINCE2 syllabus area will appear once you click ‘Submit Paper & Grade’ on the current paper.";
@@ -20872,15 +20964,15 @@ window.PRINCE2_PAPERS.push({
       for (const sec of SYLLABUS_ORDER) {
         const qs = paper.questions.filter((q) => q.section === sec);
         if (qs.length === 0) continue;
-        let answered = 0;
+        let gradedInSec = 0;
         let correct = 0;
         for (const q of qs) {
-          if (ansMap[q.number]) {
-            answered += 1;
+          if (ansMap[q.number] && isQuestionGraded(paper.id, q.number)) {
+            gradedInSec += 1;
             if (ansMap[q.number] === q.answer) correct += 1;
           }
         }
-        const pct = Math.round((correct / qs.length) * 100);
+        const pct = gradedInSec > 0 ? Math.round((correct / gradedInSec) * 100) : 0;
 
         const row = document.createElement("div");
         row.className = "syllabus-row";
@@ -20896,7 +20988,7 @@ window.PRINCE2_PAPERS.push({
         track.appendChild(fill);
 
         const statEl = document.createElement("span");
-        statEl.textContent = `${correct}/${qs.length} (${answered} ans)`;
+        statEl.textContent = `${correct}/${qs.length} (${gradedInSec} graded)`;
 
         row.append(nameEl, track, statEl);
         els.syllabusBreakdownList.appendChild(row);
@@ -20904,20 +20996,18 @@ window.PRINCE2_PAPERS.push({
     }
 
     let totalAns = 0;
-    let submittedCount = 0;
+    let totalGraded = 0;
     let totalSubmittedCorrect = 0;
     let grandTotal = 0;
     for (const p of papers) {
       const s = computePaperStats(p);
       totalAns += s.answered;
+      totalGraded += s.graded;
       grandTotal += s.total;
-      if (s.isSubmitted) {
-        submittedCount += 1;
-        totalSubmittedCorrect += s.correct;
-      }
+      totalSubmittedCorrect += s.correct;
     }
     els.overallProgressSummary.textContent =
-      `Across all ${papers.length} practice banks (${grandTotal} total questions): ${totalAns} answered; ${submittedCount} paper(s) submitted (${totalSubmittedCorrect} marks in submitted papers).`;
+      `Across all ${papers.length} practice banks (${grandTotal} total questions): ${totalAns} answered; ${totalGraded} graded (${totalSubmittedCorrect} correct).`;
     if (els.resetAllProgressBtn) {
       els.resetAllProgressBtn.textContent = `Clear All Saved Progress (All ${papers.length} Papers)`;
     }
@@ -21227,14 +21317,14 @@ window.PRINCE2_PAPERS.push({
     if (resetScope === "all") {
       state.answers = {};
       state.flags = {};
-      state.submittedPapers = {};
+      state.gradedQuestions = {};
       state.celebratedPapers = {};
       announce("Cleared all saved answers across all papers.");
     } else {
       const pid = getActivePaper().id;
       delete state.answers[pid];
       delete state.flags[pid];
-      delete state.submittedPapers[pid];
+      delete state.gradedQuestions[pid];
       delete state.celebratedPapers[pid];
       announce(`Reset saved answers for ${getActivePaper().shortTitle}.`);
     }
